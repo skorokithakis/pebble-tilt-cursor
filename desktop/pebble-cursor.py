@@ -36,7 +36,7 @@ MIN_ACCEL_LENGTH = 100.0
 
 SWAP_AXES = False
 INVERT_X = False
-INVERT_Y = False
+INVERT_Y = True
 
 BUTTON_CODES = {
     "left": ecodes.BTN_LEFT,
@@ -130,6 +130,7 @@ class CursorController:
         self.frozen = False
         self.held_buttons: set[str] = set()
         self.owner: ServerConnection | None = None
+        self.accel_messages = 0
 
     def claim_ownership(self, connection: ServerConnection) -> None:
         # A phone reconnect may arrive before the old dead connection is noticed, so the
@@ -148,6 +149,7 @@ class CursorController:
     def handle_message(self, message: dict[str, Any]) -> None:
         message_type = message["type"]
         if message_type == "accel":
+            self.accel_messages += 1
             self.handle_accel(message["x"], message["y"], message["z"])
         elif message_type == "center":
             if self.smoothed_gravity is not None:
@@ -253,7 +255,14 @@ def create_handler(
     return handler
 
 
-async def main(port: int, token: str) -> None:
+async def report_accel_rate(controller: CursorController) -> None:
+    while True:
+        await asyncio.sleep(1)
+        print(f"Accel messages/s: {controller.accel_messages}", flush=True)
+        controller.accel_messages = 0
+
+
+async def main(port: int, token: str, verbose: bool) -> None:
     controller = CursorController(create_device())
     async with serve(
         create_handler(controller),
@@ -262,14 +271,18 @@ async def main(port: int, token: str) -> None:
         process_request=create_token_check(token),
     ):
         print(f"Listening on ws://{HOST}:{port}")
-        await asyncio.Event().wait()
+        if verbose:
+            await report_accel_rate(controller)
+        else:
+            await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--token", required=True)
+    parser.add_argument("--verbose", action="store_true")
     arguments = parser.parse_args()
     if not arguments.token:
         parser.error("--token must not be empty")
-    asyncio.run(main(arguments.port, arguments.token))
+    asyncio.run(main(arguments.port, arguments.token, arguments.verbose))

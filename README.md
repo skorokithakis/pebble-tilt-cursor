@@ -49,11 +49,9 @@ sudo udevadm trigger
 ./desktop/pebble-cursor.py --token <token>
 ```
 
-`uv` installs the Python dependencies on first run. The script listens on `0.0.0.0:8765`; pass `--port <port>` to change the port. `--token` is required and must not be empty: clients must connect to `ws://<desktop-ip>:8765/?token=<token>`, and connections with a missing or different token are rejected with HTTP 403 at the handshake. Plain `ws://` sends the token in clear text, so use this on trusted networks only.
+`uv` installs the Python dependencies on first run. The script listens on `0.0.0.0:8765`; pass `--port <port>` to change the port. `--token` is required and must not be empty: clients must connect to `ws://<desktop-ip>:8765/?token=<token>`, and connections with a missing or different token are rejected with HTTP 403 at the handshake. Plain `ws://` sends the token in clear text, so use this on trusted networks only. Pass `--verbose` to print the number of accelerometer messages received per second.
 
-### 3. Configure and install the watch app
-
-Copy `watch/src/pkjs/config.example.js` to `watch/src/pkjs/config.js` (gitignored). In it, set `HOST` to the desktop's LAN IP address, `TOKEN` to the same token you pass to `--token`, and `PORT` if you changed the default port. These values are built into the app, so rebuild and reinstall after changing them.
+### 3. Build and install the watch app
 
 Build the watch app from the `watch/` directory and install it on the phone:
 
@@ -66,6 +64,14 @@ pebble install --phone <phone-ip>
 Or, through the CloudPebble connection: `pebble install --cloudpebble`.
 
 Make sure Developer Connection is enabled in the Pebble mobile app. To try it in the emulator instead, use `pebble install --emulator gabbro`.
+
+In the Pebble phone app, open the app's settings (gear icon) and enter:
+
+- **Host**: the desktop's LAN IP address.
+- **Port**: the desktop receiver's port (default 8765).
+- **Token**: the same token you pass to `--token`.
+
+The settings are stored on the phone and the app reconnects immediately after saving. Until host and token are set, the app does not try to connect.
 
 Keep the watch app open while using it: it must be in the foreground for accelerometer and touch events to reach the desktop.
 

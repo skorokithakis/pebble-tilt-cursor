@@ -1,14 +1,77 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// HOST, PORT and TOKEN live in the gitignored config.js so the token never
-// reaches git; copy config.example.js to config.js and fill it in.
-var config = require("./config");
-var HOST = config.HOST;
-var PORT = config.PORT;
-var TOKEN = config.TOKEN;
+var DEFAULT_PORT = 8765;
 var RECONNECT_DELAY_MS = 1000;
 
 var socket = null;
 var reconnectTimer = null;
+var warnedUnconfigured = false;
+
+function loadSettings() {
+  var port = parseInt(localStorage.getItem("port"), 10);
+  return {
+    host: localStorage.getItem("host") || "",
+    port: port > 0 ? port : DEFAULT_PORT,
+    token: localStorage.getItem("token") || ""
+  };
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function buildConfigurationPage(settings) {
+  var html = [
+    "<!DOCTYPE html>",
+    "<html>",
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    "<title>Settings</title>",
+    "<style>",
+    "body { font-family: sans-serif; margin: 16px; color: #111; background: #fff; }",
+    "h1 { font-size: 20px; font-weight: 600; margin: 0 0 16px; }",
+    "label { display: block; margin-top: 16px; font-size: 14px; }",
+    "input { box-sizing: border-box; width: 100%; margin-top: 4px; padding: 10px; font-size: 16px; border: 1px solid #888; border-radius: 4px; }",
+    "button { width: 100%; margin-top: 24px; padding: 12px; font-size: 16px; color: #fff; background: #111; border: 0; border-radius: 4px; }",
+    "</style>",
+    "</head>",
+    "<body>",
+    "<h1>Settings</h1>",
+    '<form id="settings">',
+    '<label for="host">Host</label>',
+    '<input id="host" type="text" value="' + escapeHtml(settings.host) + '" autocapitalize="off" autocomplete="off" autocorrect="off" required>',
+    '<label for="port">Port</label>',
+    '<input id="port" type="number" value="' + escapeHtml(settings.port) + '">',
+    '<label for="token">Token</label>',
+    '<input id="token" type="text" value="' + escapeHtml(settings.token) + '" autocapitalize="off" autocomplete="off" autocorrect="off" required>',
+    '<button type="submit">Save</button>',
+    "</form>",
+    "<script>",
+    'document.getElementById("settings").addEventListener("submit", function(event) {',
+    "  event.preventDefault();",
+    '  var host = document.getElementById("host").value.trim();',
+    '  var token = document.getElementById("token").value.trim();',
+    '  if (host === "" || token === "") {',
+    "    return;",
+    "  }",
+    '  var port = parseInt(document.getElementById("port").value, 10) || ' + DEFAULT_PORT + ";",
+    "  var values = {host: host, port: port, token: token};",
+    "  var encoded = encodeURIComponent(JSON.stringify(values));",
+    '  var returnTo = window.location.search.match(/[?&]return_to=([^&]*)/);',
+    "  // The emulator passes return_to; the phone intercepts the pebblejs://close scheme.",
+    '  window.location.href = returnTo ? decodeURIComponent(returnTo[1]) + encoded : "pebblejs://close#" + encoded;',
+    "});",
+    "</script>",
+    "</body>",
+    "</html>"
+  ];
+  return html.join("\n");
+}
 
 function scheduleReconnect() {
   if (reconnectTimer !== null) {
@@ -21,15 +84,45 @@ function scheduleReconnect() {
 }
 
 function connect() {
-  socket = new WebSocket("ws://" + HOST + ":" + PORT + "/?token=" + encodeURIComponent(TOKEN));
-  socket.onopen = function() {
-    console.log("Connected to ws://" + HOST + ":" + PORT);
+  var settings = loadSettings();
+  if (settings.host === "" || settings.token === "") {
+    if (!warnedUnconfigured) {
+      console.log("Host and token are not set; open settings to configure");
+      warnedUnconfigured = true;
+    }
+    return;
+  }
+  warnedUnconfigured = false;
+  var newSocket = new WebSocket(
+    "ws://" + settings.host + ":" + settings.port + "/?token=" + encodeURIComponent(settings.token)
+  );
+  socket = newSocket;
+  newSocket.onopen = function() {
+    if (socket === newSocket) {
+      console.log("Connected to ws://" + settings.host + ":" + settings.port);
+    }
   };
-  socket.onclose = function() {
-    console.log("Disconnected from ws://" + HOST + ":" + PORT);
+  newSocket.onclose = function() {
+    if (socket !== newSocket) {
+      return;
+    }
+    console.log("Disconnected from ws://" + settings.host + ":" + settings.port);
     socket = null;
     scheduleReconnect();
   };
+}
+
+function reconnect() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (socket !== null) {
+    var oldSocket = socket;
+    socket = null;
+    oldSocket.close();
+  }
+  connect();
 }
 
 function sendMessage(message) {
@@ -41,6 +134,28 @@ function sendMessage(message) {
 
 Pebble.addEventListener("ready", function() {
   connect();
+});
+
+Pebble.addEventListener("showConfiguration", function() {
+  var page = buildConfigurationPage(loadSettings());
+  Pebble.openURL("data:text/html;charset=utf-8," + encodeURIComponent(page));
+});
+
+Pebble.addEventListener("webviewclosed", function(event) {
+  if (!event.response) {
+    return;
+  }
+  var values = JSON.parse(decodeURIComponent(event.response));
+  var host = String(values.host || "").trim();
+  var token = String(values.token || "").trim();
+  if (host === "" || token === "") {
+    return;
+  }
+  var port = parseInt(values.port, 10) || DEFAULT_PORT;
+  localStorage.setItem("host", host);
+  localStorage.setItem("port", String(port));
+  localStorage.setItem("token", token);
+  reconnect();
 });
 
 Pebble.addEventListener("appmessage", function(event) {
