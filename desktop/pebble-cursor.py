@@ -29,9 +29,10 @@ DEFAULT_PORT = 8765
 
 ABS_MIN = 0
 ABS_MAX = 65535
-ABS_CENTER = (ABS_MIN + ABS_MAX) // 2
-TILT_RANGE_DEGREES = 30.0
-SMOOTHING_FACTOR = 0.25
+ABS_CENTER = (ABS_MIN + ABS_MAX + 1) // 2
+TILT_RANGE_DEGREES = 15.0
+SMOOTHING_MS = 60.0
+OUTPUT_INTERVAL_SECONDS = 1.0 / 120.0
 MIN_ACCEL_LENGTH = 100.0
 
 SWAP_AXES = False
@@ -117,16 +118,26 @@ def tilt_offset_degrees(gravity: Vector, axis: Vector) -> float:
     return math.degrees(math.asin(component))
 
 
-def position_for_offset(offset_degrees: float) -> int:
-    normalized_offset = max(-1.0, min(1.0, offset_degrees / TILT_RANGE_DEGREES))
+def position_for_offset(offset_degrees: float, tilt_range_degrees: float) -> int:
+    normalized_offset = max(-1.0, min(1.0, offset_degrees / tilt_range_degrees))
     return round(ABS_MIN + (normalized_offset + 1.0) / 2.0 * (ABS_MAX - ABS_MIN))
 
 
 class CursorController:
-    def __init__(self, device: UInput) -> None:
+    def __init__(
+        self,
+        device: UInput,
+        tilt_range_degrees: float,
+        smoothing_ms: float,
+    ) -> None:
         self.device = device
-        self.smoothed_gravity: Vector | None = None
+        self.tilt_range_degrees = tilt_range_degrees
+        self.smoothing_seconds = smoothing_ms / 1000.0
+        self.latest_gravity: Vector | None = None
         self.center_frame: tuple[Vector, Vector] | None = None
+        self.target_position = (float(ABS_CENTER), float(ABS_CENTER))
+        self.current_position = (float(ABS_CENTER), float(ABS_CENTER))
+        self.written_position = (ABS_CENTER, ABS_CENTER)
         self.frozen = False
         self.held_buttons: set[str] = set()
         self.owner: ServerConnection | None = None
@@ -152,8 +163,10 @@ class CursorController:
             self.accel_messages += 1
             self.handle_accel(message["x"], message["y"], message["z"])
         elif message_type == "center":
-            if self.smoothed_gravity is not None:
-                self.center_frame = build_gravity_frame(self.smoothed_gravity)
+            if self.latest_gravity is not None:
+                self.center_frame = build_gravity_frame(self.latest_gravity)
+                side, vertical = self.center_frame
+                self.update_target(self.latest_gravity, side, vertical)
         elif message_type == "freeze":
             self.frozen = True
         elif message_type == "down":
@@ -167,22 +180,16 @@ class CursorController:
     def handle_accel(self, x: int, y: int, z: int) -> None:
         if math.hypot(x, y, z) < MIN_ACCEL_LENGTH:
             return
-        unit = normalized((x, y, z))
-        if self.smoothed_gravity is None:
-            self.smoothed_gravity = unit
-        else:
-            previous = self.smoothed_gravity
-            self.smoothed_gravity = (
-                previous[0] + SMOOTHING_FACTOR * (unit[0] - previous[0]),
-                previous[1] + SMOOTHING_FACTOR * (unit[1] - previous[1]),
-                previous[2] + SMOOTHING_FACTOR * (unit[2] - previous[2]),
-            )
+        gravity = normalized((x, y, z))
+        self.latest_gravity = gravity
 
         if self.center_frame is None:
-            self.center_frame = build_gravity_frame(self.smoothed_gravity)
+            self.center_frame = build_gravity_frame(gravity)
 
         side, vertical = self.center_frame
-        gravity = normalized(self.smoothed_gravity)
+        self.update_target(gravity, side, vertical)
+
+    def update_target(self, gravity: Vector, side: Vector, vertical: Vector) -> None:
         roll_offset = tilt_offset_degrees(gravity, side)
         pitch_offset = tilt_offset_degrees(gravity, vertical)
 
@@ -193,20 +200,44 @@ class CursorController:
         if INVERT_Y:
             pitch_offset = -pitch_offset
 
+        self.target_position = (
+            float(position_for_offset(roll_offset, self.tilt_range_degrees)),
+            float(position_for_offset(pitch_offset, self.tilt_range_degrees)),
+        )
+
+    def advance_output(self, elapsed_seconds: float) -> None:
         if self.frozen:
             return
+        alpha = 1.0 - math.exp(-elapsed_seconds / self.smoothing_seconds)
+        x = self.current_position[0] + alpha * (
+            self.target_position[0] - self.current_position[0]
+        )
+        y = self.current_position[1] + alpha * (
+            self.target_position[1] - self.current_position[1]
+        )
+        self.current_position = (x, y)
+        self.write_position(round(x), round(y))
 
-        self.device.write(
-            ecodes.EV_ABS,
-            ecodes.ABS_X,
-            position_for_offset(roll_offset),
-        )
-        self.device.write(
-            ecodes.EV_ABS,
-            ecodes.ABS_Y,
-            position_for_offset(pitch_offset),
-        )
-        self.device.syn()
+    async def run_output_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        previous_time = loop.time()
+        while True:
+            await asyncio.sleep(OUTPUT_INTERVAL_SECONDS)
+            now = loop.time()
+            self.advance_output(now - previous_time)
+            previous_time = now
+
+    def write_position(self, x: int, y: int) -> None:
+        changed = False
+        if x != self.written_position[0]:
+            self.device.write(ecodes.EV_ABS, ecodes.ABS_X, x)
+            changed = True
+        if y != self.written_position[1]:
+            self.device.write(ecodes.EV_ABS, ecodes.ABS_Y, y)
+            changed = True
+        if changed:
+            self.device.syn()
+            self.written_position = (x, y)
 
     def press_button(self, button: str) -> None:
         self.device.write(ecodes.EV_KEY, BUTTON_CODES[button], 1)
@@ -262,27 +293,51 @@ async def report_accel_rate(controller: CursorController) -> None:
         controller.accel_messages = 0
 
 
-async def main(port: int, token: str, verbose: bool) -> None:
-    controller = CursorController(create_device())
-    async with serve(
-        create_handler(controller),
-        HOST,
-        port,
-        process_request=create_token_check(token),
-    ):
-        print(f"Listening on ws://{HOST}:{port}")
-        if verbose:
-            await report_accel_rate(controller)
-        else:
-            await asyncio.Event().wait()
+async def main(
+    port: int,
+    token: str,
+    verbose: bool,
+    tilt_range_degrees: float,
+    smoothing_ms: float,
+) -> None:
+    controller = CursorController(create_device(), tilt_range_degrees, smoothing_ms)
+    output_task = asyncio.create_task(controller.run_output_loop())
+    try:
+        async with serve(
+            create_handler(controller),
+            HOST,
+            port,
+            process_request=create_token_check(token),
+        ):
+            print(f"Listening on ws://{HOST}:{port}")
+            if verbose:
+                await report_accel_rate(controller)
+            else:
+                await asyncio.Event().wait()
+    finally:
+        output_task.cancel()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--token", required=True)
+    parser.add_argument("--tilt-range", type=float, default=TILT_RANGE_DEGREES)
+    parser.add_argument("--smoothing-ms", type=float, default=SMOOTHING_MS)
     parser.add_argument("--verbose", action="store_true")
     arguments = parser.parse_args()
     if not arguments.token:
         parser.error("--token must not be empty")
-    asyncio.run(main(arguments.port, arguments.token, arguments.verbose))
+    if arguments.tilt_range <= 0:
+        parser.error("--tilt-range must be positive")
+    if arguments.smoothing_ms <= 0:
+        parser.error("--smoothing-ms must be positive")
+    asyncio.run(
+        main(
+            arguments.port,
+            arguments.token,
+            arguments.verbose,
+            arguments.tilt_range,
+            arguments.smoothing_ms,
+        )
+    )

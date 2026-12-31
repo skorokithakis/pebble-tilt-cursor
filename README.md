@@ -10,7 +10,7 @@ The mapping is absolute, like a joystick held at an angle: each tilt angle relat
 watch app (C) --AppMessage--> PebbleKit JS --WebSocket--> desktop/pebble-cursor.py --> uinput absolute mouse
 ```
 
-The watch app samples the accelerometer at 100 Hz, averages batches of 5, and sends the averages about 20 times per second. It reads raw touch events and sends accelerometer samples and touch-derived button events to the phone over AppMessage. PebbleKit JS converts each message to JSON and forwards it over WebSocket. The desktop script turns the tilt offsets from the calibrated gravity vector into an absolute cursor position on a virtual `uinput` device, which udev and libinput classify as an absolute mouse rather than a graphics tablet. It maps clicks and drags to left and right mouse buttons.
+The watch app samples the accelerometer at 100 Hz, averages batches of 5, and sends the averages about 20 times per second. It reads raw touch events and sends accelerometer samples and touch-derived button events to the phone over AppMessage. PebbleKit JS converts each message to JSON and forwards it over WebSocket. The desktop script turns the tilt offsets from the calibrated gravity vector into a target cursor position on a virtual `uinput` device, which udev and libinput classify as an absolute mouse rather than a graphics tablet, and updates the cursor toward that target at about 120 Hz with time-based smoothing so Bluetooth delivery bursts do not make the cursor step. It maps clicks and drags to left and right mouse buttons.
 
 ## Setup
 
@@ -49,7 +49,7 @@ sudo udevadm trigger
 ./desktop/pebble-cursor.py --token <token>
 ```
 
-`uv` installs the Python dependencies on first run. The script listens on `0.0.0.0:8765`; pass `--port <port>` to change the port. `--token` is required and must not be empty: clients must connect to `ws://<desktop-ip>:8765/?token=<token>`, and connections with a missing or different token are rejected with HTTP 403 at the handshake. Plain `ws://` sends the token in clear text, so use this on trusted networks only. Pass `--verbose` to print the number of accelerometer messages received per second.
+`uv` installs the Python dependencies on first run. The script listens on `0.0.0.0:8765`; pass `--port <port>` to change the port. `--token` is required and must not be empty: clients must connect to `ws://<desktop-ip>:8765/?token=<token>`, and connections with a missing or different token are rejected with HTTP 403 at the handshake. Plain `ws://` sends the token in clear text, so use this on trusted networks only. Pass `--tilt-range <degrees>` and `--smoothing-ms <ms>` to tune sensitivity and smoothing without editing the script, and `--verbose` to print the number of accelerometer messages received per second.
 
 ### 3. Build and install the watch app
 
@@ -92,9 +92,10 @@ Constants at the top of `desktop/pebble-cursor.py`:
 | `HOST`, `DEFAULT_PORT` | WebSocket listen address and port. |
 | `ABS_MIN`, `ABS_MAX` | Logical range of the absolute mouse axes. The compositor maps this to the desktop. |
 | `ABS_CENTER` | Middle value of the absolute mouse range, used for the initial cursor position. |
-| `TILT_RANGE_DEGREES` | Tilt offset from center, in degrees, that covers half the screen along each axis. The cursor clamps at the edges. |
-| `SMOOTHING_FACTOR` | Fraction of each new sample mixed into the smoothed tilt. Lower is smoother, higher is more responsive. |
-| `MIN_ACCEL_LENGTH` | Accelerometer samples shorter than this (in milli-g) are ignored, keeping the previous filter and calibration state. |
+| `TILT_RANGE_DEGREES` | Tilt offset from center, in degrees, that covers half the screen along each axis. The cursor clamps at the edges. Overridable with `--tilt-range`. |
+| `SMOOTHING_MS` | Time constant, in milliseconds, of the exponential smoothing that moves the cursor toward its target. Lower is more responsive, higher is smoother. Overridable with `--smoothing-ms`. |
+| `OUTPUT_INTERVAL_SECONDS` | Interval between cursor updates from the output loop (about 120 Hz), independent of the accelerometer message rate. |
+| `MIN_ACCEL_LENGTH` | Accelerometer samples shorter than this (in milli-g) are ignored, keeping the previous calibration and target state. |
 | `SWAP_AXES` | Swap the pitch and roll axes if the watch is held sideways. |
 | `INVERT_X`, `INVERT_Y` | Invert either cursor axis. |
 | `BUTTON_CODES` | Button names from the wire protocol mapped to Linux key codes. |
