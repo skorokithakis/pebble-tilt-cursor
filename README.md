@@ -1,6 +1,8 @@
-# Pebble cursor
+# Pebble tilt cursor
 
-Use a Pebble Round 2 watch as an air mouse for a Linux Wayland desktop. Tilt the watch to move the cursor, tap the screen for clicks and drags, and press Select to re-center.
+Use a Pebble Round 2 watch as an absolute pointer for a Linux Wayland desktop. Tilt the watch to move the cursor, tap the screen for clicks and drags, and press Select to re-center.
+
+The mapping is absolute, like a joystick held at an angle: each tilt angle relative to the center you set corresponds to one screen position, so returning the watch to center returns the cursor to the middle of the screen. The Round 2 has no gyroscope; tilt comes from the accelerometer measuring gravity, so rotation around the vertical axis (yaw) is not used.
 
 ## Architecture
 
@@ -60,6 +62,8 @@ cd watch
 pebble build
 pebble install --phone <phone-ip>
 ```
+
+Or, through the CloudPebble connection: `pebble install --cloudpebble`.
 
 Make sure Developer Connection is enabled in the Pebble mobile app. To try it in the emulator instead, use `pebble install --emulator gabbro`.
 
