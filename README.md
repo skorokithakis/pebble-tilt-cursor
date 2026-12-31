@@ -1,0 +1,92 @@
+# Pebble cursor
+
+Use a Pebble Round 2 watch as an air mouse for a Linux Wayland desktop. Tilt the watch to move the cursor, tap the screen for clicks and drags, and press Select to re-center.
+
+## Architecture
+
+```
+watch app (C) --AppMessage--> PebbleKit JS --WebSocket--> desktop/pebble-cursor.py --> uinput absolute mouse
+```
+
+The watch app samples the accelerometer at 100 Hz, averages batches of 5, and sends the averages about 20 times per second. It reads raw touch events and sends accelerometer samples and touch-derived button events to the phone over AppMessage. PebbleKit JS converts each message to JSON and forwards it over WebSocket. The desktop script turns the tilt offsets from the calibrated gravity vector into an absolute cursor position on a virtual `uinput` device, which udev and libinput classify as an absolute mouse rather than a graphics tablet. It maps clicks and drags to left and right mouse buttons.
+
+## Setup
+
+### 1. Enable `uinput` on the desktop
+
+Load the module:
+
+```
+sudo modprobe uinput
+```
+
+To load it at boot:
+
+```
+echo uinput | sudo tee /etc/modules-load.d/uinput.conf
+```
+
+Give your user access to `/dev/uinput` through a dedicated `uinput` group. Create `/etc/udev/rules.d/99-uinput.rules` with:
+
+```
+KERNEL=="uinput", GROUP="uinput", MODE="0660"
+```
+
+Then create the group, add yourself to it, and reload udev (log out and back in afterwards):
+
+```
+sudo groupadd --system uinput
+sudo usermod -aG uinput "$USER"
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
+
+### 2. Run the desktop receiver
+
+```
+./desktop/pebble-cursor.py --token <token>
+```
+
+`uv` installs the Python dependencies on first run. The script listens on `0.0.0.0:8765`; pass `--port <port>` to change the port. `--token` is required and must not be empty: clients must connect to `ws://<desktop-ip>:8765/?token=<token>`, and connections with a missing or different token are rejected with HTTP 403 at the handshake. Plain `ws://` sends the token in clear text, so use this on trusted networks only.
+
+### 3. Configure and install the watch app
+
+Set `HOST` in `watch/src/pkjs/index.js` to the desktop's LAN IP address, set `TOKEN` there to the same token you pass to `--token` (replace the `change-me` placeholder), and set `PORT` there too if you changed the default port.
+
+Build the watch app from the `watch/` directory and install it on the phone:
+
+```
+cd watch
+pebble build
+pebble install --phone <phone-ip>
+```
+
+Make sure Developer Connection is enabled in the Pebble mobile app. To try it in the emulator instead, use `pebble install --emulator gabbro`.
+
+Keep the watch app open while using it: it must be in the foreground for accelerometer and touch events to reach the desktop.
+
+## Usage
+
+- Tilt the watch to move the cursor. The first accelerometer sample sets the center, so the cursor starts in the middle of the screen.
+- Press **Select** to make the current orientation the new center.
+- Tap the screen to left-click.
+- Touch and hold for 250 ms without moving, then tilt and lift, to drag with the left button.
+- Slide your finger more than 25 px for a right click; slide, hold and tilt to drag with the right button.
+
+## Tuning
+
+Constants at the top of `desktop/pebble-cursor.py`:
+
+| Constant | Meaning |
+| --- | --- |
+| `HOST`, `DEFAULT_PORT` | WebSocket listen address and port. |
+| `ABS_MIN`, `ABS_MAX` | Logical range of the absolute mouse axes. The compositor maps this to the desktop. |
+| `ABS_CENTER` | Middle value of the absolute mouse range, used for the initial cursor position. |
+| `TILT_RANGE_DEGREES` | Tilt offset from center, in degrees, that covers half the screen along each axis. The cursor clamps at the edges. |
+| `SMOOTHING_FACTOR` | Fraction of each new sample mixed into the smoothed tilt. Lower is smoother, higher is more responsive. |
+| `MIN_ACCEL_LENGTH` | Accelerometer samples shorter than this (in milli-g) are ignored, keeping the previous filter and calibration state. |
+| `SWAP_AXES` | Swap the pitch and roll axes if the watch is held sideways. |
+| `INVERT_X`, `INVERT_Y` | Invert either cursor axis. |
+| `BUTTON_CODES` | Button names from the wire protocol mapped to Linux key codes. |
+
+The tap/hold timeout (`TOUCH_HOLD_MS`, 250 ms) and slide threshold (`TOUCH_MOVE_THRESHOLD_PX`, 25 px) are constants at the top of `watch/src/c/main.c`.

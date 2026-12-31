@@ -1,0 +1,33 @@
+{
+  "name": "gabbro-relay",
+  "author": "Stavros Korokithakis",
+  "version": "1.0.0",
+  "keywords": ["pebble-app"],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Gabbro Relay",
+    "uuid": "dfdc4ad8-19dd-461e-b585-c9ebf01806bb",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "gabbro"
+    ],
+    "watchapp": {
+      "watchface": false
+    },
+    "messageKeys": [
+      "TYPE",
+      "X",
+      "Y",
+      "Z",
+      "BUTTON"
+    ],
+    "usesPermissions": [
+      "LocalNetwork"
+    ],
+    "resources": {
+      "media": []
+    }
+  }
+}
