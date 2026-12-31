@@ -16,7 +16,7 @@ You need an Android phone and a separate desktop receiver. Set up the receiver b
 
 In the Pebble phone app, open Tilt Cursor settings and enter the desktop address, port (default 8765) and receiver token. Use a trusted local network. The phone sends the token without encryption, so choose one you don't use elsewhere.
 
-Known issue: When the desktop receiver is offline, the watch app can freeze and stop responding to Back.
+If the desktop or phone link is down, the watch shows "Desktop offline" or "Phone offline" and stops sending until it reconnects.
 
 Controls:
 

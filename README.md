@@ -10,7 +10,7 @@ The mapping is absolute, like a joystick held at an angle: each tilt angle relat
 watch app (C) --AppMessage--> PebbleKit JS --WebSocket--> desktop/pebble-cursor.py --> uinput absolute mouse
 ```
 
-The watch app samples the accelerometer at 100 Hz, averages batches of 5, and sends the averages about 20 times per second. It reads raw touch events and sends accelerometer samples and touch-derived button events to the phone over AppMessage. PebbleKit JS converts each message to JSON and forwards it over WebSocket. The desktop script turns the tilt offsets from the calibrated gravity vector into a target cursor position on a virtual `uinput` device, which udev and libinput classify as an absolute mouse rather than a graphics tablet, and updates the cursor toward that target at about 120 Hz with time-based smoothing so Bluetooth delivery bursts do not make the cursor step. It maps clicks and drags to left and right mouse buttons.
+The watch app samples the accelerometer at 100 Hz, averages batches of 5, and sends the averages about 20 times per second. It reads raw touch events and sends accelerometer samples and touch-derived button events to the phone over AppMessage. PebbleKit JS converts each message to JSON and forwards it over WebSocket, and sends the WebSocket relay state back to the watch. The watch only sends samples and input while the relay state is connected and the phone is reachable; otherwise it keeps the local display working and probes the phone with a hello message on a bounded backoff. The desktop script turns the tilt offsets from the calibrated gravity vector into a target cursor position on a virtual `uinput` device, which udev and libinput classify as an absolute mouse rather than a graphics tablet, and updates the cursor toward that target at about 120 Hz with time-based smoothing so Bluetooth delivery bursts do not make the cursor step. It maps clicks and drags to left and right mouse buttons.
 
 ## Setup
 
@@ -83,6 +83,12 @@ Keep the watch app open while using it: it must be in the foreground for acceler
 - Tap the screen to left-click.
 - Touch and hold for 250 ms without moving, then tilt and lift, to drag with the left button.
 - Slide your finger more than 25 px for a right click; slide, hold and tilt to drag with the right button.
+
+## Offline behaviour
+
+While the desktop receiver is unreachable or the phone connection is down, the watch shows `Desktop offline` or `Phone offline` instead of the input hints. Tilt display, Up/Down rotation and Select recenter continue to work locally, but accelerometer samples, taps, swipes, holds and Select presses are not sent or queued. The watch returns Bluetooth to normal sniff power while offline, and dropping offline input avoids replaying stale clicks and preserves battery life.
+
+The watch sends only a hello probe while offline, backing off from 1 s to a 10 s cap and resetting when the link comes up. PebbleKit JS replies with the current relay state; if its WebSocket is down, it reconnects with the same 1 s to 10 s backoff and resets the delay when the socket opens. After 3 s without a message from the watch, PebbleKit JS closes the socket and waits for the next watch message before reconnecting. A send that stays in flight for more than 2 s without a callback also marks the link down. Back closes the app at any time.
 
 ## Tuning
 

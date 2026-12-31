@@ -25,7 +25,8 @@
       "X",
       "Y",
       "Z",
-      "BUTTON"
+      "BUTTON",
+      "CONNECTED"
     ],
     "usesPermissions": [
       "LocalNetwork"

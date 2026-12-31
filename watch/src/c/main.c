@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <math.h>
 #include <pebble.h>
+#include <string.h>
 #include "message_keys.auto.h"
 
 #define TOUCH_HOLD_MS 250
@@ -23,6 +24,9 @@
 #define DISPLAY_PI 3.14159265358979323846f
 #define ROTATION_STEPS 4
 #define PERSIST_KEY_ROTATION 1
+#define STUCK_SEND_MS 2000
+#define PROBE_INITIAL_MS 1000
+#define PROBE_MAX_MS 10000
 
 static const char *const s_rotation_labels[ROTATION_STEPS] = {
   "Rotation: 0°",
@@ -65,6 +69,14 @@ typedef enum {
   PressIndicatorRight,
 } PressIndicator;
 
+typedef enum {
+  LinkDownReasonStart,
+  LinkDownReasonDesktop,
+  LinkDownReasonPhone,
+  LinkDownReasonSend,
+  LinkDownReasonStuck,
+} LinkDownReason;
+
 typedef struct {
   float x;
   float y;
@@ -100,6 +112,15 @@ static int16_t s_touch_start_y;
 static int16_t s_touch_last_x;
 static int16_t s_touch_last_y;
 static AppTimer *s_touch_timer;
+static bool s_link_up;
+static LinkDownReason s_link_down_reason;
+static bool s_js_connected;
+static uint32_t s_probe_delay_ms;
+static AppTimer *s_probe_timer;
+static bool s_outbox_in_flight;
+static bool s_outbox_is_probe;
+static bool s_outbox_needs_probe;
+static uint32_t s_outbox_started_ms;
 
 static const char *prv_control_type_name(ControlType type) {
   switch (type) {
@@ -119,6 +140,156 @@ static const char *prv_control_type_name(ControlType type) {
 
 static void prv_flush_control_queue(void);
 static void prv_send_accel(int32_t x, int32_t y, int32_t z);
+static void prv_refresh_display(void);
+static void prv_set_link_down(LinkDownReason reason);
+static void prv_try_set_link_up(void);
+static void prv_reset_touch_state(void);
+static void prv_cancel_touch_timer(void);
+
+static uint32_t prv_now_ms(void) {
+  // time_ms returns only the millisecond part; combine it with seconds across boundaries.
+  time_t seconds = 0;
+  uint16_t milliseconds = 0;
+  time_ms(&seconds, &milliseconds);
+  return (uint32_t)seconds * 1000u + milliseconds;
+}
+
+static void prv_mark_link_failed(LinkDownReason reason) {
+  s_js_connected = false;
+  s_outbox_needs_probe = true;
+  s_outbox_is_probe = false;
+  prv_set_link_down(reason);
+}
+
+static void prv_handle_send_failure(AppMessageResult result) {
+  if (result == APP_MSG_BUSY && s_outbox_in_flight) {
+    return;
+  }
+  prv_mark_link_failed(result == APP_MSG_BUSY ? LinkDownReasonStuck : LinkDownReasonSend);
+}
+
+static void prv_probe_timer_callback(void *context);
+
+static void prv_schedule_probe(void) {
+  if (s_link_up || s_probe_timer != NULL) {
+    return;
+  }
+  s_probe_timer = app_timer_register(s_probe_delay_ms, prv_probe_timer_callback, NULL);
+  s_probe_delay_ms *= 2;
+  if (s_probe_delay_ms > PROBE_MAX_MS) {
+    s_probe_delay_ms = PROBE_MAX_MS;
+  }
+}
+
+static void prv_set_link_down(LinkDownReason reason) {
+  static const char *const reason_names[] = {
+    "start", "desktop", "phone", "send", "stuck",
+  };
+  if (!s_link_up) {
+    if ((reason == LinkDownReasonDesktop || reason == LinkDownReasonPhone) &&
+        s_link_down_reason != reason) {
+      s_link_down_reason = reason;
+      prv_refresh_display();
+    }
+    return;
+  }
+  s_link_up = false;
+  s_link_down_reason = reason;
+  s_js_connected = false;
+  s_control_in_flight = false;
+  APP_LOG(APP_LOG_LEVEL_INFO, "Link down %s", reason_names[reason]);
+  app_comm_set_sniff_interval(SNIFF_INTERVAL_NORMAL);
+  s_probe_delay_ms = PROBE_INITIAL_MS;
+  prv_schedule_probe();
+  prv_refresh_display();
+}
+
+static void prv_try_set_link_up(void) {
+  if (s_link_up || !s_js_connected || s_outbox_needs_probe ||
+      !connection_service_peek_pebble_app_connection() ||
+      !connection_service_peek_pebblekit_connection()) {
+    return;
+  }
+  s_link_up = true;
+  APP_LOG(APP_LOG_LEVEL_INFO, "Link up");
+  if (s_probe_timer != NULL) {
+    app_timer_cancel(s_probe_timer);
+    s_probe_timer = NULL;
+  }
+  s_probe_delay_ms = PROBE_INITIAL_MS;
+  app_comm_set_sniff_interval(SNIFF_INTERVAL_REDUCED);
+  s_control_head = 0;
+  s_control_count = 0;
+  s_control_in_flight = false;
+  prv_reset_touch_state();
+  prv_refresh_display();
+}
+
+// On a Round 2 with Android, unlocking the phone was seen to stall one AppMessage for over a
+// minute with neither the sent nor the failed callback, while every later begin returned
+// APP_MSG_BUSY. PebbleOS keeps the outbox busy after its ack timeout until the transport
+// consumes the data, so callbacks cannot detect this. App timers and Back also stopped while
+// accel callbacks kept running, which is why the accel handler drives this check too.
+static void prv_check_stuck_send(uint32_t now) {
+  if (!s_outbox_in_flight) {
+    return;
+  }
+  int32_t elapsed = (int32_t)(now - s_outbox_started_ms);
+  if (elapsed >= 0 && elapsed <= STUCK_SEND_MS) {
+    return;
+  }
+  s_outbox_in_flight = false;
+  s_control_in_flight = false;
+  prv_mark_link_failed(LinkDownReasonStuck);
+}
+
+static void prv_probe_timer_callback(void *context) {
+  s_probe_timer = NULL;
+  if (s_link_up) {
+    return;
+  }
+  prv_check_stuck_send(prv_now_ms());
+  DictionaryIterator *iter;
+  AppMessageResult begin_result = app_message_outbox_begin(&iter);
+  if (begin_result != APP_MSG_OK) {
+    prv_handle_send_failure(begin_result);
+  } else {
+    dict_write_cstring(iter, MESSAGE_KEY_TYPE, "hello");
+    AppMessageResult send_result = app_message_outbox_send();
+    if (send_result != APP_MSG_OK) {
+      prv_handle_send_failure(send_result);
+    } else {
+      s_outbox_in_flight = true;
+      s_outbox_is_probe = true;
+      s_outbox_started_ms = prv_now_ms();
+    }
+  }
+  prv_schedule_probe();
+}
+
+static void prv_connection_handler(bool connected) {
+  if (!connected) {
+    prv_set_link_down(LinkDownReasonPhone);
+  }
+}
+
+static void prv_inbox_received(DictionaryIterator *iter, void *context) {
+  Tuple *type_tuple = dict_find(iter, MESSAGE_KEY_TYPE);
+  if (type_tuple == NULL || strcmp(type_tuple->value->cstring, "status") != 0) {
+    return;
+  }
+  Tuple *connected_tuple = dict_find(iter, MESSAGE_KEY_CONNECTED);
+  if (connected_tuple == NULL) {
+    return;
+  }
+  if (connected_tuple->value->int32 != 0) {
+    s_js_connected = true;
+    prv_try_set_link_up();
+  } else {
+    s_js_connected = false;
+    prv_set_link_down(LinkDownReasonDesktop);
+  }
+}
 
 static bool prv_has_control_slots(uint8_t needed) {
   return CONTROL_QUEUE_CAPACITY - s_control_count >= s_gesture_reserved_slots + needed;
@@ -147,6 +318,9 @@ static void prv_push_accel_control(int32_t x, int32_t y, int32_t z) {
 }
 
 static void prv_enqueue_control(ControlType type, SideButton button) {
+  if (!s_link_up) {
+    return;
+  }
   if (!prv_has_control_slots(1)) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "Control queue full, dropping %s", prv_control_type_name(type));
     return;
@@ -155,6 +329,9 @@ static void prv_enqueue_control(ControlType type, SideButton button) {
 }
 
 static void prv_enqueue_gesture_control(ControlType type, SideButton button) {
+  if (!s_link_up) {
+    return;
+  }
   if (s_gesture_reserved_slots == 0) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "Missing gesture reservation, dropping %s",
             prv_control_type_name(type));
@@ -180,23 +357,39 @@ static void prv_write_control(DictionaryIterator *iter, const ControlMessage *me
 }
 
 static void prv_flush_control_queue(void) {
-  if (s_control_count == 0 || s_control_in_flight) {
+  if (!s_link_up || s_control_count == 0 || s_control_in_flight || s_outbox_in_flight) {
     return;
   }
   DictionaryIterator *iter;
-  if (app_message_outbox_begin(&iter) != APP_MSG_OK) {
+  AppMessageResult begin_result = app_message_outbox_begin(&iter);
+  if (begin_result != APP_MSG_OK) {
+    prv_handle_send_failure(begin_result);
     return;
   }
   const ControlMessage *message = &s_control_queue[s_control_head];
   prv_write_control(iter, message);
-  if (app_message_outbox_send() != APP_MSG_OK) {
-    APP_LOG(APP_LOG_LEVEL_ERROR, "Failed to send control %s", prv_control_type_name(message->type));
+  AppMessageResult send_result = app_message_outbox_send();
+  if (send_result != APP_MSG_OK) {
+    prv_handle_send_failure(send_result);
     return;
   }
   s_control_in_flight = true;
+  s_outbox_in_flight = true;
+  s_outbox_is_probe = false;
+  s_outbox_started_ms = prv_now_ms();
 }
 
 static void prv_outbox_sent(DictionaryIterator *iter, void *context) {
+  bool was_probe = s_outbox_is_probe;
+  s_outbox_in_flight = false;
+  s_outbox_is_probe = false;
+  if (was_probe) {
+    s_outbox_needs_probe = false;
+    prv_try_set_link_up();
+  }
+  if (!s_link_up) {
+    return;
+  }
   if (s_control_in_flight) {
     s_control_head = (s_control_head + 1) % CONTROL_QUEUE_CAPACITY;
     s_control_count--;
@@ -206,9 +399,9 @@ static void prv_outbox_sent(DictionaryIterator *iter, void *context) {
 }
 
 static void prv_outbox_failed(DictionaryIterator *iter, AppMessageResult reason, void *context) {
-  APP_LOG(APP_LOG_LEVEL_WARNING, "Outbox message failed: %d", reason);
+  s_outbox_in_flight = false;
   s_control_in_flight = false;
-  prv_flush_control_queue();
+  prv_mark_link_failed(LinkDownReasonSend);
 }
 
 static void prv_refresh_display(void) {
@@ -426,6 +619,16 @@ static void prv_display_update_proc(Layer *layer, GContext *ctx) {
   graphics_draw_text(ctx, s_rotation_labels[s_rotation_steps], guide_font,
                      GRect(0, 48, bounds.size.w, 18), GTextOverflowModeTrailingEllipsis,
                      GTextAlignmentCenter, NULL);
+  if (!s_link_up) {
+    graphics_context_set_text_color(ctx, GColorOrange);
+    const char *status = s_link_down_reason == LinkDownReasonPhone
+                             ? "Phone offline"
+                             : "Desktop offline";
+    graphics_draw_text(ctx, status, guide_font,
+                       GRect(0, 194, bounds.size.w, 18), GTextOverflowModeTrailingEllipsis,
+                       GTextAlignmentCenter, NULL);
+    return;
+  }
   graphics_draw_text(ctx, "Tap: left click  Swipe: right click", guide_font,
                      GRect(0, 194, bounds.size.w, 18), GTextOverflowModeTrailingEllipsis,
                      GTextAlignmentCenter, NULL);
@@ -435,22 +638,35 @@ static void prv_display_update_proc(Layer *layer, GContext *ctx) {
 }
 
 static void prv_send_accel(int32_t x, int32_t y, int32_t z) {
+  if (!s_link_up) {
+    return;
+  }
   if (s_control_count > 0) {
     // Retry a stalled control send; accel never jumps ahead of pending controls.
     prv_flush_control_queue();
     return;
   }
+  if (s_outbox_in_flight) {
+    return;
+  }
   DictionaryIterator *iter;
-  if (app_message_outbox_begin(&iter) != APP_MSG_OK) {
+  AppMessageResult begin_result = app_message_outbox_begin(&iter);
+  if (begin_result != APP_MSG_OK) {
+    prv_handle_send_failure(begin_result);
     return;
   }
   dict_write_cstring(iter, MESSAGE_KEY_TYPE, "accel");
   dict_write_int32(iter, MESSAGE_KEY_X, x);
   dict_write_int32(iter, MESSAGE_KEY_Y, y);
   dict_write_int32(iter, MESSAGE_KEY_Z, z);
-  if (app_message_outbox_send() != APP_MSG_OK) {
-    APP_LOG(APP_LOG_LEVEL_DEBUG, "Accel message dropped while outbox busy");
+  AppMessageResult send_result = app_message_outbox_send();
+  if (send_result != APP_MSG_OK) {
+    prv_handle_send_failure(send_result);
+    return;
   }
+  s_outbox_in_flight = true;
+  s_outbox_is_probe = false;
+  s_outbox_started_ms = prv_now_ms();
 }
 
 static void prv_accel_handler(AccelData *data, uint32_t num_samples) {
@@ -468,6 +684,7 @@ static void prv_accel_handler(AccelData *data, uint32_t num_samples) {
   int32_t average_x = sum_x / (int32_t)num_samples;
   int32_t average_y = sum_y / (int32_t)num_samples;
   int32_t average_z = sum_z / (int32_t)num_samples;
+  prv_check_stuck_send(prv_now_ms());
   prv_process_accel_sample(average_x, average_y, average_z);
 }
 
@@ -511,13 +728,20 @@ static void prv_touch_timer_callback(void *context) {
   prv_set_press_indicator(PressIndicatorLeft);
 }
 
+static void prv_reset_touch_state(void) {
+  prv_cancel_touch_timer();
+  s_touch_state = TouchStateIdle;
+  s_gesture_reserved_slots = 0;
+  prv_set_press_indicator(PressIndicatorNone);
+}
+
 static void prv_touch_handler(const TouchEvent *event, void *context) {
   switch (event->type) {
     case TouchEvent_Touchdown:
       if (s_touch_state != TouchStateIdle) {
         break;
       }
-      if (CONTROL_QUEUE_CAPACITY - s_control_count < TOUCH_GESTURE_CONTROL_SLOTS) {
+      if (s_link_up && CONTROL_QUEUE_CAPACITY - s_control_count < TOUCH_GESTURE_CONTROL_SLOTS) {
         APP_LOG(APP_LOG_LEVEL_ERROR, "Control queue full, ignoring touch gesture");
         break;
       }
@@ -526,8 +750,10 @@ static void prv_touch_handler(const TouchEvent *event, void *context) {
       s_touch_start_y = event->y;
       s_touch_last_x = event->x;
       s_touch_last_y = event->y;
-      s_gesture_reserved_slots = TOUCH_GESTURE_CONTROL_SLOTS;
-      prv_enqueue_gesture_control(ControlTypeFreeze, ButtonLeft);
+      if (s_link_up) {
+        s_gesture_reserved_slots = TOUCH_GESTURE_CONTROL_SLOTS;
+        prv_enqueue_gesture_control(ControlTypeFreeze, ButtonLeft);
+      }
       prv_cancel_touch_timer();
       s_touch_timer = app_timer_register(TOUCH_HOLD_MS, prv_touch_timer_callback, NULL);
       break;
@@ -581,12 +807,15 @@ static void prv_select_click_handler(ClickRecognizerRef recognizer, void *contex
     prv_enqueue_control(ControlTypeCenter, ButtonLeft);
     return;
   }
-  if (!prv_has_control_slots(2)) {
+  if (s_link_up && !prv_has_control_slots(2)) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "Control queue full, dropping recenter");
     return;
   }
   prv_set_center_gravity(s_latest_gravity);
   prv_set_ball_offset(0, 0);
+  if (!s_link_up) {
+    return;
+  }
   // The receiver centers on its last received accel sample, so send the physical
   // center orientation first and then the center message.
   prv_push_accel_control(s_latest_raw_x, s_latest_raw_y, s_latest_raw_z);
@@ -642,12 +871,12 @@ static void prv_window_unload(Window *window) {
 static void prv_init(void) {
   app_message_register_outbox_sent(prv_outbox_sent);
   app_message_register_outbox_failed(prv_outbox_failed);
+  app_message_register_inbox_received(prv_inbox_received);
   app_message_open(256, 256);
 
-  // AppMessage round trips cap the accel stream at the single-slot outbox rate;
-  // reduce the Bluetooth sniff interval for lower latency/throughput while open,
-  // accepting the significant increase in Bluetooth power consumption.
-  app_comm_set_sniff_interval(SNIFF_INTERVAL_REDUCED);
+  app_comm_set_sniff_interval(SNIFF_INTERVAL_NORMAL);
+  s_link_down_reason = LinkDownReasonStart;
+  s_probe_delay_ms = PROBE_INITIAL_MS;
 
   s_touch_state = TouchStateIdle;
   s_ball_offset = GPointZero;
@@ -681,10 +910,21 @@ static void prv_init(void) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "Failed to set accel sampling rate: %d", sampling_rate_result);
   }
   touch_service_subscribe(prv_touch_handler, NULL);
+  connection_service_subscribe((ConnectionHandlers) {
+    .pebble_app_connection_handler = prv_connection_handler,
+    .pebblekit_connection_handler = prv_connection_handler,
+  });
+  prv_schedule_probe();
+  APP_LOG(APP_LOG_LEVEL_INFO, "Link down start");
 }
 
 static void prv_deinit(void) {
+  if (s_probe_timer != NULL) {
+    app_timer_cancel(s_probe_timer);
+    s_probe_timer = NULL;
+  }
   prv_cancel_touch_timer();
+  connection_service_unsubscribe();
   touch_service_unsubscribe();
   accel_data_service_unsubscribe();
   window_destroy(s_window);

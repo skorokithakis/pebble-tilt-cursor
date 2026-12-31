@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 var DEFAULT_PORT = 8765;
 var RECONNECT_DELAY_MS = 1000;
+var MAX_RECONNECT_DELAY_MS = 10000;
 var MIN_ACCEL_LENGTH = 100;
+var STATUS_RETRY_DELAY_MS = 500;
+var STATUS_MAX_ATTEMPTS = 4;
+var IDLE_TIMEOUT_MS = 3000;
 
 var socket = null;
 var reconnectTimer = null;
+var reconnectDelayMs = RECONNECT_DELAY_MS;
+var statusRetryTimer = null;
+var statusAttempts = 0;
+var statusInFlight = false;
+var idle = false;
+var idleTimer = null;
+var lastWatchMessageAt = 0;
 var warnedUnconfigured = false;
 // One startup center sync per watch app launch; reconnects keep the receiver's calibration.
 var centerOnFirstAccel = true;
@@ -76,17 +87,31 @@ function buildConfigurationPage(settings) {
   return html.join("\n");
 }
 
+function hasActiveSocket() {
+  return socket !== null &&
+    (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN);
+}
+
+function relayConnected() {
+  return socket !== null && socket.readyState === WebSocket.OPEN;
+}
+
 function scheduleReconnect() {
-  if (reconnectTimer !== null) {
+  if (idle || reconnectTimer !== null) {
     return;
   }
+  var delay = reconnectDelayMs;
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
   reconnectTimer = setTimeout(function() {
     reconnectTimer = null;
     connect();
-  }, RECONNECT_DELAY_MS);
+  }, delay);
 }
 
 function connect() {
+  if (idle || hasActiveSocket()) {
+    return;
+  }
   var settings = loadSettings();
   if (settings.host === "" || settings.token === "") {
     if (!warnedUnconfigured) {
@@ -101,31 +126,133 @@ function connect() {
   );
   socket = newSocket;
   newSocket.onopen = function() {
-    if (socket === newSocket) {
-      console.log("Connected to ws://" + settings.host + ":" + settings.port);
-    }
-  };
-  newSocket.onclose = function() {
     if (socket !== newSocket) {
       return;
     }
-    console.log("Disconnected from ws://" + settings.host + ":" + settings.port);
+    reconnectDelayMs = RECONNECT_DELAY_MS;
+    console.log("WS open " + settings.host + ":" + settings.port);
+    publishRelayStatus();
+  };
+  newSocket.onclose = function(event) {
+    if (socket !== newSocket) {
+      return;
+    }
+    console.log("WS close " + event.code);
     socket = null;
+    publishRelayStatus();
     scheduleReconnect();
   };
 }
 
-function reconnect() {
+function cancelReconnect() {
   if (reconnectTimer !== null) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+}
+
+// A connected watch sends accel at about 20 Hz, so silence means the watch is offline or its
+// outbox is stalled. Closing the socket makes the receiver release held buttons and unfreeze,
+// which the stalled watch cannot ask for itself. Staying idle until the watch speaks again
+// avoids reconnecting to the desktop for a watch that is not sending.
+function enterIdle() {
+  if (idle) {
+    return;
+  }
+  idle = true;
+  cancelReconnect();
   if (socket !== null) {
     var oldSocket = socket;
     socket = null;
     oldSocket.close();
   }
+  publishRelayStatus();
+}
+
+function scheduleIdleCheck() {
+  if (idle || idleTimer !== null) {
+    return;
+  }
+  var delay = IDLE_TIMEOUT_MS - (Date.now() - lastWatchMessageAt);
+  if (delay < 0) {
+    delay = 0;
+  }
+  idleTimer = setTimeout(function() {
+    idleTimer = null;
+    if (idle) {
+      return;
+    }
+    if (Date.now() - lastWatchMessageAt < IDLE_TIMEOUT_MS) {
+      scheduleIdleCheck();
+      return;
+    }
+    enterIdle();
+  }, delay);
+}
+
+function noteWatchMessage() {
+  lastWatchMessageAt = Date.now();
+  var wasIdle = idle;
+  if (idle) {
+    idle = false;
+    connect();
+  }
+  scheduleIdleCheck();
+  return wasIdle;
+}
+
+function reconnect() {
+  cancelReconnect();
+  idle = false;
+  reconnectDelayMs = RECONNECT_DELAY_MS;
+  if (socket !== null) {
+    var oldSocket = socket;
+    socket = null;
+    oldSocket.close();
+  }
+  lastWatchMessageAt = Date.now();
+  publishRelayStatus();
+  scheduleIdleCheck();
   connect();
+}
+
+function sendRelayStatus() {
+  if (statusInFlight) {
+    return;
+  }
+  var connected = relayConnected();
+  statusInFlight = true;
+  Pebble.sendAppMessage(
+    {TYPE: "status", CONNECTED: connected ? 1 : 0},
+    function() {
+      statusInFlight = false;
+      statusAttempts = 0;
+      if (connected !== relayConnected()) {
+        sendRelayStatus();
+      }
+    },
+    function() {
+      statusInFlight = false;
+      if (connected !== relayConnected()) {
+        statusAttempts = 0;
+        sendRelayStatus();
+      } else if (++statusAttempts < STATUS_MAX_ATTEMPTS) {
+        statusRetryTimer = setTimeout(function() {
+          statusRetryTimer = null;
+          sendRelayStatus();
+        }, STATUS_RETRY_DELAY_MS);
+      }
+    }
+  );
+}
+
+function publishRelayStatus() {
+  statusAttempts = 0;
+  if (statusRetryTimer !== null) {
+    clearTimeout(statusRetryTimer);
+    statusRetryTimer = null;
+  }
+  sendRelayStatus();
 }
 
 function sendMessage(message) {
@@ -137,6 +264,8 @@ function sendMessage(message) {
 }
 
 Pebble.addEventListener("ready", function() {
+  lastWatchMessageAt = Date.now();
+  scheduleIdleCheck();
   connect();
 });
 
@@ -163,6 +292,7 @@ Pebble.addEventListener("webviewclosed", function(event) {
 });
 
 Pebble.addEventListener("appmessage", function(event) {
+  var wasIdle = noteWatchMessage();
   var payload = event.payload;
   switch (payload.TYPE) {
     case "accel":
@@ -181,6 +311,12 @@ Pebble.addEventListener("appmessage", function(event) {
     case "down":
     case "up":
       sendMessage({type: payload.TYPE, button: payload.BUTTON});
+      break;
+    case "hello":
+      if (!wasIdle && socket === null && reconnectTimer === null) {
+        connect();
+      }
+      publishRelayStatus();
       break;
   }
 });
