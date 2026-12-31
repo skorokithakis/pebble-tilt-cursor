@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // HOST, PORT and TOKEN live in the gitignored config.js so the token never
 // reaches git; copy config.example.js to config.js and fill it in.
 var config = require("./config");

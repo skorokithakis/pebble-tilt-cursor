@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "keywords": ["pebble-app"],
   "private": true,
+  "license": "AGPL-3.0-or-later",
   "dependencies": {},
   "pebble": {
     "displayName": "Tilt Cursor",

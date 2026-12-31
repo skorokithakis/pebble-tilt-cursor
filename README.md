@@ -94,3 +94,7 @@ Constants at the top of `desktop/pebble-cursor.py`:
 | `BUTTON_CODES` | Button names from the wire protocol mapped to Linux key codes. |
 
 The tap/hold timeout (`TOUCH_HOLD_MS`, 250 ms) and slide threshold (`TOUCH_MOVE_THRESHOLD_PX`, 25 px) are constants at the top of `watch/src/c/main.c`.
+
+## License
+
+Copyright (C) 2026 Stavros Korokithakis. Licensed under the GNU Affero General Public License, version 3 or (at your option) any later version. See `LICENSE`.
