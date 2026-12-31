@@ -51,7 +51,7 @@ sudo udevadm trigger
 
 ### 3. Configure and install the watch app
 
-Set `HOST` in `watch/src/pkjs/index.js` to the desktop's LAN IP address, set `TOKEN` there to the same token you pass to `--token` (replace the `change-me` placeholder), and set `PORT` there too if you changed the default port.
+Copy `watch/src/pkjs/config.example.js` to `watch/src/pkjs/config.js` (gitignored). In it, set `HOST` to the desktop's LAN IP address, `TOKEN` to the same token you pass to `--token`, and `PORT` if you changed the default port. These values are built into the app, so rebuild and reinstall after changing them.
 
 Build the watch app from the `watch/` directory and install it on the phone:
 

@@ -1,0 +1,5 @@
+module.exports = {
+  HOST: "192.168.1.10",
+  PORT: 8765,
+  TOKEN: "change-me"
+};

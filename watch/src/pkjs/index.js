@@ -1,6 +1,9 @@
-var HOST = "192.168.1.10";
-var PORT = 8765;
-var TOKEN = "change-me";
+// HOST, PORT and TOKEN live in the gitignored config.js so the token never
+// reaches git; copy config.example.js to config.js and fill it in.
+var config = require("./config");
+var HOST = config.HOST;
+var PORT = config.PORT;
+var TOKEN = config.TOKEN;
 var RECONNECT_DELAY_MS = 1000;
 
 var socket = null;

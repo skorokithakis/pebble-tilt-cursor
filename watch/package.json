@@ -1,12 +1,12 @@
 {
-  "name": "gabbro-relay",
+  "name": "tilt-cursor",
   "author": "Stavros Korokithakis",
   "version": "1.0.0",
   "keywords": ["pebble-app"],
   "private": true,
   "dependencies": {},
   "pebble": {
-    "displayName": "Gabbro Relay",
+    "displayName": "Tilt Cursor",
     "uuid": "dfdc4ad8-19dd-461e-b585-c9ebf01806bb",
     "sdkVersion": "3",
     "enableMultiJS": true,
