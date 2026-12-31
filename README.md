@@ -78,7 +78,8 @@ Keep the watch app open while using it: it must be in the foreground for acceler
 ## Usage
 
 - Tilt the watch to move the cursor. The first accelerometer sample sets the center, so the cursor starts in the middle of the screen.
-- Press **Select** to make the current orientation the new center.
+- Press **Up** or **Down** to rotate the tilt mapping 90° clockwise or counterclockwise. The rotation is saved across launches and shown below the title.
+- Press **Select** to make the current orientation the new center. Recentering keeps the selected rotation.
 - Tap the screen to left-click.
 - Touch and hold for 250 ms without moving, then tilt and lift, to drag with the left button.
 - Slide your finger more than 25 px for a right click; slide, hold and tilt to drag with the right button.

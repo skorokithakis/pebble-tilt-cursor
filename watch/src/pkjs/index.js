@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 var DEFAULT_PORT = 8765;
 var RECONNECT_DELAY_MS = 1000;
+var MIN_ACCEL_LENGTH = 100;
 
 var socket = null;
 var reconnectTimer = null;
 var warnedUnconfigured = false;
+// One startup center sync per watch app launch; reconnects keep the receiver's calibration.
+var centerOnFirstAccel = true;
 
 function loadSettings() {
   var port = parseInt(localStorage.getItem("port"), 10);
@@ -127,9 +130,10 @@ function reconnect() {
 
 function sendMessage(message) {
   if (socket === null || socket.readyState !== WebSocket.OPEN) {
-    return;
+    return false;
   }
   socket.send(JSON.stringify(message));
+  return true;
 }
 
 Pebble.addEventListener("ready", function() {
@@ -162,7 +166,13 @@ Pebble.addEventListener("appmessage", function(event) {
   var payload = event.payload;
   switch (payload.TYPE) {
     case "accel":
-      sendMessage({type: "accel", x: payload.X, y: payload.Y, z: payload.Z});
+      if (sendMessage({type: "accel", x: payload.X, y: payload.Y, z: payload.Z}) &&
+          centerOnFirstAccel &&
+          Math.sqrt(payload.X * payload.X + payload.Y * payload.Y +
+                    payload.Z * payload.Z) >= MIN_ACCEL_LENGTH) {
+        centerOnFirstAccel = false;
+        sendMessage({type: "center"});
+      }
       break;
     case "center":
     case "freeze":
